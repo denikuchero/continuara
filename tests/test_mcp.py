@@ -15,7 +15,7 @@ def test_mcp_initialize_lists_tools_and_runs_workflow(client: TestClient, admin)
     initialized = rpc(client, headers, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
     assert initialized.status_code == 200
     assert initialized.json()["result"]["serverInfo"]["name"] == "continuara"
-    assert initialized.json()["result"]["serverInfo"]["version"] == "2.9.0rc53"
+    assert initialized.json()["result"]["serverInfo"]["version"] == "2.9.0rc54"
     instructions = initialized.json()["result"]["instructions"]
     for required in ("context_packet_get", "memory_recall", "Checkpoints", "work_item_closeout", "project-bound"):
         assert required in instructions
@@ -32,7 +32,8 @@ def test_mcp_initialize_lists_tools_and_runs_workflow(client: TestClient, admin)
         "project": "default", "root": "docs", "files": [{"path": "research.md", "content": "full report"}],
     }}, 25).json()
     assert "Markdown import is disabled" in disabled_import["error"]["message"]
-    assert len(names) == 73
+    assert {'memory_get','memory_maintenance_get','memory_maintenance_apply'} <= names
+    assert len(names) == 76
     inbox = rpc(client, headers, "tools/call", {"name": "attention_inbox_get", "arguments": {"project": "default", "limit": 10}}, 24).json()["result"]["structuredContent"]
     assert set(inbox["sections"]) == {"incoming_requests", "responses_received", "quick_notes", "assigned_tasks", "overdue_tasks", "knowledge_review", "freshness_due"}
     assert "memory_supersede" in names
@@ -331,7 +332,7 @@ def test_mcp_tool_discovery_is_filtered_by_project_token_scopes(client: TestClie
     ).json()
     bound = {"Authorization": f"Bearer {issued['token']}"}
     names = {tool["name"] for tool in rpc(client, bound, "tools/list").json()["result"]["tools"]}
-    assert names == {"documentation_maintenance_get", "memory_recall", "memory_subject_suggest", "resource_list", "resource_access_check", "resource_freshness_due", "document_tree", "document_get", "document_search", "document_revision_list", "document_links", "document_template_list", "document_export", "lesson_proposal_list", "project_instructions", "context_packet_get", "knowledge_shared_get", "knowledge_changes_get", "publication_rules_get"}
+    assert names == {"memory_get", "memory_maintenance_get", "documentation_maintenance_get", "memory_recall", "memory_subject_suggest", "resource_list", "resource_access_check", "resource_freshness_due", "document_tree", "document_get", "document_search", "document_revision_list", "document_links", "document_template_list", "document_export", "lesson_proposal_list", "project_instructions", "context_packet_get", "knowledge_shared_get", "knowledge_changes_get", "publication_rules_get"}
     assert "task_create" not in names
     assert "memory_save" not in names
     packet = rpc(client, bound, "tools/call", {"name": "context_packet_get", "arguments": {"max_chars": 4000}}, 17).json()["result"]["structuredContent"]

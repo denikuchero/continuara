@@ -137,6 +137,7 @@ class SharedKnowledge:
 
     def publish(self, project_id: str, actor: str, data: KnowledgePublish):
         from .store import ConflictError
+        from .memory_maintenance import effective_state, lineage_deadlines
         now = datetime.now(timezone.utc).isoformat()
         with self.db.connect() as conn:
             lock = " FOR UPDATE" if self.db.backend == "postgres" else ""
@@ -144,6 +145,8 @@ class SharedKnowledge:
             memory = conn.execute("SELECT * FROM memories WHERE id=? AND project_id=? AND status='confirmed' AND deleted_at IS NULL" + lock, (data.memory_id, project_id)).fetchone()
             if not rule or not memory or not memory["subject_key"]:
                 raise ValueError("Publish requires an enabled audience rule and confirmed keyed knowledge")
+            if not effective_state(conn,dict(memory))['eligible']:
+                raise ValueError('expired or review-due knowledge cannot be published')
             if len(memory["body"]) > 6000 or len(memory["title"]) > 240:
                 raise ValueError("Publish a bounded conclusion (body <= 6000, title <= 240); keep full artifacts external")
             if memory['source_ref']:
@@ -154,9 +157,10 @@ class SharedKnowledge:
                 return dict(old)  # Retry of the same publication is inert.
             if (old["version"] if old else 0) != data.expected_version:
                 raise ConflictError("publication version conflict; read current publication before replacing")
-            values = (memory["id"], memory["version"], memory["title"], memory["body"], memory["kind"], memory["source_ref"], actor, now)
+            valid_until,review_after = lineage_deadlines(conn,project_id,memory['id'])
+            values = (memory["id"], memory["version"], memory["title"], memory["body"], memory["kind"], memory["source_ref"], valid_until,review_after,actor, now)
             if old:
-                cur = conn.execute("""UPDATE shared_knowledge SET source_memory_id=?,source_version=?,title=?,body=?,kind=?,source_ref=?,
+                cur = conn.execute("""UPDATE shared_knowledge SET source_memory_id=?,source_version=?,title=?,body=?,kind=?,source_ref=?,valid_until=?,review_after=?,
                     published_by=?,updated_at=?,status='active',version=version+1 WHERE id=? AND version=?""", values + (old["id"], data.expected_version))
                 if cur.rowcount != 1:
                     raise ConflictError("publication version conflict")
@@ -164,19 +168,21 @@ class SharedKnowledge:
             else:
                 key = str(uuid.uuid4())
                 conn.execute("""INSERT INTO shared_knowledge(id,project_id,target_project_id,rule_id,subject_key,
-                    source_memory_id,source_version,title,body,kind,source_ref,published_by,updated_at,status,version)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'active',1)""", (key, project_id, rule["target_project_id"], rule["id"], memory["subject_key"]) + values)
+                    source_memory_id,source_version,title,body,kind,source_ref,valid_until,review_after,published_by,updated_at,status,version)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active',1)""", (key, project_id, rule["target_project_id"], rule["id"], memory["subject_key"]) + values)
             return dict(conn.execute("SELECT * FROM shared_knowledge WHERE id=?", (key,)).fetchone())
 
     def read(self, project_id: str, data: KnowledgeRead, outgoing=False):
         outgoing = outgoing or data.outgoing
         field = "project_id" if outgoing else "target_project_id"
+        time = datetime.now(timezone.utc).isoformat().replace('+00:00','Z')
+        deadlines = () if outgoing else (time,time)
         with self.db.connect() as conn:
             rows = conn.execute(f"""SELECT id,subject_key,title,body,kind,source_ref,source_version,status,version,updated_at
                 {',source_memory_id' if outgoing else ''}
                 FROM shared_knowledge WHERE {field}=? AND (?='' OR lower(title) LIKE ? OR lower(body) LIKE ?)
-                {' ' if outgoing else "AND status='active'"} ORDER BY updated_at DESC,id LIMIT ?""",
-                (project_id, data.query, '%' + data.query.lower() + '%', '%' + data.query.lower() + '%', data.limit)).fetchall()
+                {' ' if outgoing else "AND status='active' AND (valid_until IS NULL OR valid_until>?) AND (review_after IS NULL OR review_after>?)"} ORDER BY updated_at DESC,id LIMIT ?""",
+                (project_id, data.query, '%' + data.query.lower() + '%', '%' + data.query.lower() + '%', *deadlines,data.limit)).fetchall()
         return [dict(r) for r in rows]
 
     def changes(self, project_id: str, principal: str, data: KnowledgeChanges):

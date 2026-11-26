@@ -15,7 +15,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-CLIENT_VERSION = "2.9.0rc53"
+CLIENT_VERSION = "2.9.0rc54"
 MCP_PROTOCOL_VERSION = "2025-06-18"
 
 

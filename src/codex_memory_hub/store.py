@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from .db import Connection, Database, PostgresDatabase
 from .continuity import selection
+from .memory_maintenance import eligibility_sql, dependency_sql, effective_state, state as memory_state, source_root, bounded_context
 from .security import hash_password, issue_session, issue_token, parse_session, parse_token, secret_digest, token_digest, token_matches, verify_password
 
 
@@ -1160,11 +1161,20 @@ class Store:
                 (memory_id, project_id, data["kind"], data["title"], data["body"], data["status"],
                  data["confidence"], data.get("source_ref"), json.dumps(data.get("tags", []), ensure_ascii=False), subject_key, actor),
             )
+            self._set_memory_policy(connection, memory_id, data)
             self._snapshot_memory(connection, memory_id, actor, "created")
             self._audit(connection, self._project_organization(connection, project_id), project_id, actor, "memory.created", "memory", memory_id, {"kind": data["kind"], "status": data["status"]})
         result = self.get_memory(project_id, memory_id)
         assert result
         return result
+
+    @staticmethod
+    def _set_memory_policy(connection, memory_id, data):
+        fields = {key:data[key] for key in ('context_tier','protected','cool_after_days','valid_until','review_after') if key in data}
+        if 'protected' in fields:
+            fields['protected'] = int(fields['protected'])
+        if fields:
+            connection.execute('UPDATE memories SET '+','.join(f'{key}=?' for key in fields)+' WHERE id=?', (*fields.values(),memory_id))
 
     def _snapshot_memory(self, connection: Connection, memory_id: str, actor: str, change_type: str, source_resource_id: str | None = None) -> None:
         connection.execute(
@@ -1173,6 +1183,25 @@ class Store:
                FROM memories WHERE id=?""",
             (_id(), actor, change_type, source_resource_id, memory_id),
         )
+        row = connection.execute('SELECT * FROM memories WHERE id=?',(memory_id,)).fetchone()
+        metadata = {key:row[key] for key in ('context_tier','protected','cool_after_days','valid_until','review_after','last_verified_at','last_applied_at','applied_count')}
+        connection.execute('UPDATE memory_revisions SET maintenance_metadata=? WHERE memory_id=? AND revision=?', (json.dumps(metadata),memory_id,row['version']))
+
+    def _invalidate_memory_dependents(self, connection, project_id, memory_id, actor):
+        rows = connection.execute("""WITH RECURSIVE affected(id) AS (
+            SELECT ? UNION
+            SELECT CASE WHEN e.relation='depends_on' THEN e.from_memory_id ELSE e.to_memory_id END
+            FROM memory_edges e JOIN affected a ON
+              (e.relation='depends_on' AND e.to_memory_id=a.id) OR
+              (e.relation IN ('supports','resulted_in') AND e.from_memory_id=a.id)
+            WHERE e.project_id=?
+        ) SELECT m.id FROM memories m JOIN affected a ON m.id=a.id
+          WHERE m.project_id=? AND m.id<>? AND m.deleted_at IS NULL AND m.status IN ('active','confirmed')""",
+          (memory_id,project_id,project_id,memory_id)).fetchall()
+        for row in rows:
+            connection.execute("UPDATE memories SET status='unverified',version=version+1,updated_at=? WHERE id=?",(_now(),row['id']))
+            self._snapshot_memory(connection,row['id'],actor,'dependency_invalidated')
+            self._activity(connection,project_id,'decision',row['id'],'memory.dependency_invalidated',{'source_memory_id':memory_id},actor)
 
     def list_memory_revisions(self, project_id: str, memory_id: str, limit: int = 100) -> list[dict[str, Any]] | None:
         with self.db.connect() as connection:
@@ -1187,7 +1216,10 @@ class Store:
 
     def get_memory(self, project_id: str, memory_id: str) -> dict[str, Any] | None:
         with self.db.connect() as connection:
-            return _row(connection.execute("SELECT * FROM memories WHERE id=? AND project_id=? AND deleted_at IS NULL", (memory_id, project_id)).fetchone())
+            row = _row(connection.execute("SELECT * FROM memories WHERE id=? AND project_id=? AND deleted_at IS NULL", (memory_id, project_id)).fetchone())
+            if row:
+                row['eligibility'] = effective_state(connection,row)
+        return row
 
     def list_memories(self, project_id: str, limit: int = 100) -> list[dict[str, Any]]:
         with self.db.connect() as connection:
@@ -1200,14 +1232,24 @@ class Store:
         fts = _fts_query(query)
         if not fts:
             with self.db.connect() as connection:
-                status_clause = " AND status IN ('active','confirmed')" if for_context else ""
+                status_clause = ' AND '+eligibility_sql()+' AND '+dependency_sql() if for_context else ''
+                parameters = (project_id,_now(),_now(),_now(),_now()) if for_context else (project_id,)
+                if for_context:
+                    age = "COALESCE(last_applied_at,created_at)::timestamptz + cool_after_days * interval '1 day' > ?::timestamptz" if self.db.backend=='postgres' else 'julianday(COALESCE(last_applied_at,created_at))+cool_after_days>julianday(?)'
+                    status_clause += " AND (protected=1 OR kind IN ('decision','procedure') OR (context_tier='auto' AND (cool_after_days=0 OR "+age+')))'
+                    parameters = (*parameters,_now())
                 rows = connection.execute(
                     f"SELECT * FROM memories WHERE project_id=? AND deleted_at IS NULL{status_clause} ORDER BY updated_at DESC LIMIT ?",
-                    (project_id, limit),
+                    (*parameters, limit),
                 ).fetchall()
-            return [_row(row) for row in rows]  # type: ignore[misc]
+            result = [_row(row) for row in rows]
+            return [row for row in result if not for_context or memory_state(row)['context_tier']!='cold'][:limit]
         with self.db.connect() as connection:
-            status_clause = "m.status IN ('active','confirmed')" if for_context else "m.status NOT IN ('archived','superseded')"
+            status_clause = eligibility_sql('m')+' AND '+dependency_sql('m') if for_context else "m.status NOT IN ('archived','superseded')"
+            deadlines = (_now(),_now(),_now(),_now()) if for_context else ()
+            exact = connection.execute(f'SELECT m.* FROM memories m WHERE m.project_id=? AND m.deleted_at IS NULL AND {status_clause} AND m.subject_key=? LIMIT ?', (project_id,*deadlines,query,limit)).fetchall()
+            if exact:
+                return [_row(row) for row in exact]
             if self.db.backend == "postgres":
                 postgres_query = " | ".join(f"'{word}':*" for word in re.findall(r"[\w-]+", query, flags=re.UNICODE)[:20])
                 rows = connection.execute(
@@ -1215,7 +1257,7 @@ class Store:
                        FROM memories m WHERE m.project_id=? AND m.deleted_at IS NULL AND {status_clause}
                        AND to_tsvector('simple',coalesce(title,'') || ' ' || coalesce(body,'') || ' ' || coalesce(tags,'')) @@ to_tsquery('simple',?)
                        ORDER BY rank DESC,m.updated_at DESC LIMIT ?""",
-                    (postgres_query, project_id, postgres_query, limit),
+                    (postgres_query, project_id, *deadlines, postgres_query, limit),
                 ).fetchall()
             else:
                 rows = connection.execute(
@@ -1224,7 +1266,7 @@ class Store:
                        WHERE memories_fts MATCH ? AND m.project_id=? AND m.deleted_at IS NULL
                          AND {status_clause}
                        ORDER BY rank, m.updated_at DESC LIMIT ?""",
-                    (fts, project_id, limit),
+                    (fts, project_id, *deadlines, limit),
                 ).fetchall()
         return [_row(row) for row in rows]  # type: ignore[misc]
 
@@ -1272,6 +1314,7 @@ class Store:
             if cursor.rowcount != 1:
                 raise ConflictError("stale memory version")
             self._snapshot_memory(connection, memory_id, actor, "superseded")
+            self._invalidate_memory_dependents(connection,project_id,memory_id,actor)
             connection.execute(
                 """INSERT INTO memories(id,project_id,kind,title,body,status,confidence,source_ref,tags,subject_key,created_by,created_at,updated_at)
                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -1279,6 +1322,7 @@ class Store:
                  data["confidence"], data.get("source_ref"), json.dumps(data.get("tags", []), ensure_ascii=False),
                  subject_key, actor, now, now),
             )
+            self._set_memory_policy(connection, replacement_id, data)
             self._snapshot_memory(connection, replacement_id, actor, "created_as_replacement")
             edge_id = _id()
             connection.execute(
@@ -1293,35 +1337,38 @@ class Store:
         return self.get_memory(project_id, replacement_id)
 
     def update_memory(self, project_id: str, memory_id: str, actor: str, data: dict[str, Any]) -> dict[str, Any] | None:
-        current = self.get_memory(project_id, memory_id)
-        if not current:
-            return None
         expected_version = data.pop("expected_version", None)
         fields = {key: value for key, value in data.items() if value is not None}
-        if current["status"] in ("superseded", "archived") and fields.get("status") in ("active", "confirmed"):
-            raise ConflictError("historical knowledge cannot become current through a generic update")
-        if current.get("subject_key") and current["status"] in ("active", "confirmed"):
-            changed_claim = any(key in fields and fields[key] != current[key] for key in ("title", "body"))
-            if changed_claim:
-                raise ConflictError("changing a governed current claim requires memory_supersede")
-            if fields.get("subject_key") and fields["subject_key"] != current["subject_key"]:
-                raise ConflictError("a governed current claim cannot change subject_key")
         if "tags" in fields:
             fields["tags"] = json.dumps(fields["tags"], ensure_ascii=False)
-        if fields:
-            fields["updated_at"] = _now()
-            assignments = ",".join(f"{key}=?" for key in fields) + ",version=version+1"
-            with self.db.connect() as connection:
-                if expected_version is None:
-                    cursor = connection.execute(f"UPDATE memories SET {assignments} WHERE id=? AND project_id=?", (*fields.values(), memory_id, project_id))
-                else:
-                    cursor = connection.execute(
-                        f"UPDATE memories SET {assignments} WHERE id=? AND project_id=? AND version=?",
-                        (*fields.values(), memory_id, project_id, expected_version),
-                    )
+        if 'protected' in fields:
+            fields['protected'] = int(fields['protected'])
+        with self.db.connect() as connection:
+            lock = ' FOR UPDATE' if self.db.backend=='postgres' else ''
+            if not lock:
+                connection.execute('BEGIN IMMEDIATE')
+            current = _row(connection.execute('SELECT * FROM memories WHERE project_id=? AND id=? AND deleted_at IS NULL'+lock,(project_id,memory_id)).fetchone())
+            if not current:
+                return None
+            if expected_version is not None and current['version'] != expected_version:
+                raise ConflictError('stale memory version')
+            if current['status'] in ('superseded','archived') and any(fields[key]!=current[key] for key in ('status','title','body','subject_key','source_ref') if key in fields):
+                raise ConflictError('historical knowledge is terminal')
+            governed = current.get('subject_key') and (current['status'] in ('active','confirmed') or connection.execute(
+                "SELECT 1 FROM memory_revisions WHERE project_id=? AND memory_id=? AND subject_key IS NOT NULL AND status IN ('active','confirmed') LIMIT 1",(project_id,memory_id)).fetchone())
+            if governed and any(fields[key]!=current[key] for key in ('title','body','subject_key','source_ref') if key in fields):
+                raise ConflictError('changing a governed claim requires memory_supersede')
+            if current['status']=='unverified' and fields.get('status') in ('active','confirmed'):
+                raise ConflictError('use evidence-backed memory_maintenance_apply to verify knowledge')
+            if fields:
+                fields['updated_at'] = _now()
+                assignments = ','.join(f'{key}=?' for key in fields)+',version=version+1'
+                cursor = connection.execute(f'UPDATE memories SET {assignments} WHERE id=? AND project_id=? AND version=?',(*fields.values(),memory_id,project_id,current['version']))
                 if cursor.rowcount != 1:
                     raise ConflictError("stale memory version")
                 self._snapshot_memory(connection, memory_id, actor, "updated")
+                if fields.get('status') in ('unverified','archived','superseded') or any(key in fields for key in ('title','body','source_ref')):
+                    self._invalidate_memory_dependents(connection,project_id,memory_id,actor)
                 self._audit(connection, self._project_organization(connection, project_id), project_id, actor, "memory.updated", "memory", memory_id, {"fields": sorted(fields)})
         return self.get_memory(project_id, memory_id)
 
@@ -1345,9 +1392,16 @@ class Store:
                 "INSERT INTO memory_edges(id,project_id,from_memory_id,to_memory_id,relation) VALUES(?,?,?,?,?)",
                 (edge_id, project_id, data["from_memory_id"], data["to_memory_id"], data["relation"]),
             )
+            if data['relation'] in ('depends_on','supports','resulted_in'):
+                dependent = source if data['relation']=='depends_on' else target
+                state = effective_state(connection,dependent)
+                updated_status = dependent['status'] if state['eligible'] or dependent['status'] in ('archived','superseded') else 'unverified'
+                connection.execute('UPDATE memories SET status=?,version=version+1,updated_at=? WHERE id=?',(updated_status,_now(),dependent['id']))
+                self._snapshot_memory(connection,dependent['id'],actor,'dependency_added')
             if data["relation"] == "supersedes" and target["status"] != "superseded":
                 connection.execute("UPDATE memories SET status='superseded',version=version+1,updated_at=? WHERE id=? AND project_id=?", (_now(), target["id"], project_id))
                 self._snapshot_memory(connection, target["id"], actor, "superseded_by_edge")
+                self._invalidate_memory_dependents(connection,project_id,target['id'],actor)
                 self._activity(connection, project_id, "decision", target["id"], "memory.superseded", {"replacement_id": source["id"], "edge_id": edge_id}, actor)
             self._audit(connection, self._project_organization(connection, project_id), project_id, actor, "memory.edge_created", "memory_edge", edge_id, {"relation": data["relation"]})
             row = connection.execute("SELECT * FROM memory_edges WHERE id=?", (edge_id,)).fetchone()
@@ -1676,11 +1730,14 @@ class Store:
             with self.db.connect() as connection:
                 return _row(connection.execute("SELECT * FROM resources WHERE id=? AND project_id=?", (resource_id, project_id)).fetchone())
         with self.db.connect() as connection:
-            current_row = connection.execute("SELECT * FROM resources WHERE id=? AND project_id=?", (resource_id, project_id)).fetchone()
+            lock = ' FOR UPDATE' if self.db.backend=='postgres' else ''
+            if not lock:
+                connection.execute('BEGIN IMMEDIATE')
+            current_row = connection.execute("SELECT * FROM resources WHERE id=? AND project_id=?"+lock, (resource_id, project_id)).fetchone()
             current = _row(current_row)
             if not current:
                 return None
-            fingerprint_changed = bool(current.get("fingerprint") and "fingerprint" in fields and fields["fingerprint"] != current.get("fingerprint"))
+            fingerprint_changed = bool("fingerprint" in fields and fields["fingerprint"] != current.get("fingerprint"))
             if fingerprint_changed:
                 fields["status"] = "stale"
             fields["updated_at"] = _now()
@@ -1697,10 +1754,11 @@ class Store:
                 return None
             self._snapshot_resource(connection, resource_id, actor, "fingerprint_changed" if fingerprint_changed else "updated")
             stale_memories: list[str] = []
-            if fingerprint_changed:
+            if fingerprint_changed or fields.get('status') in ('archived','stale'):
                 source_expr = "properties::json->>'doc_source'" if self.db.backend == "postgres" else "json_extract(properties, '$.doc_source')"
                 lock = " FOR UPDATE" if self.db.backend == "postgres" else ""
-                pages = connection.execute(f"SELECT id,properties FROM document_nodes WHERE project_id=? AND status='active' AND {source_expr}=?" + lock, (project_id, current["locator"])).fetchall()
+                root = source_root(current['locator'])
+                pages = connection.execute(f"SELECT id,properties FROM document_nodes WHERE project_id=? AND status='active' AND ({source_expr}=? OR substr({source_expr},1,length(?)+1)=?)" + lock, (project_id, root,root,root+'#')).fetchall()
                 for page in pages:
                     props = json.loads(page["properties"] or "{}")
                     if props.get("doc_state") != "verified":
@@ -1710,13 +1768,14 @@ class Store:
                     connection.execute("UPDATE document_nodes SET properties=?,version=version+1,updated_at=?,updated_by=? WHERE id=? AND project_id=?", (json.dumps(props, ensure_ascii=False), fields["updated_at"], actor, page["id"], project_id))
                     self._snapshot_document(connection, page["id"], actor, "source fingerprint changed; re-verification required")
                 linked = connection.execute(
-                    "SELECT id FROM memories WHERE project_id=? AND source_ref=? AND deleted_at IS NULL AND status NOT IN ('archived','superseded','unverified')",
-                    (project_id, current["locator"]),
+                    "SELECT id FROM memories WHERE project_id=? AND (source_ref=? OR substr(source_ref,1,length(?)+1)=?) AND deleted_at IS NULL AND status NOT IN ('archived','superseded','unverified')",
+                    (project_id, root,root,root+'#'),
                 ).fetchall()
                 for linked_row in linked:
                     linked_id = linked_row["id"]
                     connection.execute("UPDATE memories SET status='unverified',version=version+1,updated_at=? WHERE id=? AND project_id=?", (_now(), linked_id, project_id))
                     self._snapshot_memory(connection, linked_id, actor, "source_fingerprint_changed", resource_id)
+                    self._invalidate_memory_dependents(connection,project_id,linked_id,actor)
                     stale_memories.append(linked_id)
                 self._activity(connection, project_id, "resource", resource_id, "resource.fingerprint_changed", {"linked_memories_marked_unverified": len(stale_memories)}, actor)
             self._activity(connection, project_id, "resource", resource_id, "resource.updated", {"fields": sorted(fields)}, actor)
@@ -1828,6 +1887,16 @@ class Store:
                 raise ConflictError("stale or already removed item")
             if object_type == "work_item":
                 self._snapshot_task(connection, item["id"], actor, "trashed", reason)
+            elif object_type=='memory':
+                self._snapshot_memory(connection,item['id'],actor,'trashed')
+                self._invalidate_memory_dependents(connection,project_id,item['id'],actor)
+            elif object_type=='resource':
+                root=source_root(item['locator'])
+                linked=connection.execute("SELECT id FROM memories WHERE project_id=? AND (source_ref=? OR substr(source_ref,1,length(?)+1)=?) AND deleted_at IS NULL AND status IN ('active','confirmed')",(project_id,root,root,root+'#')).fetchall()
+                for memory in linked:
+                    connection.execute("UPDATE memories SET status='unverified',version=version+1,updated_at=? WHERE id=?",(_now(),memory['id']))
+                    self._snapshot_memory(connection,memory['id'],actor,'source_trashed',item['id'])
+                    self._invalidate_memory_dependents(connection,project_id,memory['id'],actor)
             self._audit(connection, self._project_organization(connection, project_id), project_id, actor, f"{object_type}.trashed", object_type, item["id"], {"reason": reason.strip()})
             result = _row(connection.execute(f"SELECT * FROM {table} WHERE id=? AND project_id=?", (item["id"], project_id)).fetchone())
         return result
@@ -2736,7 +2805,7 @@ class Store:
             reverse=True,
         )
         active = [task for task in ranked if task["status"] not in ("done", "cancelled")][:task_limit]
-        return {"query": query, "memories": memories, "tasks": active}
+        return bounded_context({"query": query[:500], "memories": memories, "tasks": active})
 
     def _run_writer(self, connection: Connection, project_id: str, principal_id: str, actor: str) -> str:
         """Resolve a currently authenticated token to its exact enrolled device.
@@ -3253,6 +3322,7 @@ class Store:
         memories = [{
             "id": row["id"], "kind": row["kind"], "title": row["title"],
             "body": self._context_text(row["body"], 900), "status": row["status"],
+            "original_chars":len(row['body']), "truncated":len(row['body'])>900, "version":row['version'],
             "confidence": row["confidence"], "source_ref": row.get("source_ref"),
             "tags": list(row.get("tags") or [])[:12], "updated_at": row.get("updated_at"),
         } for row in memories_raw]
@@ -3439,6 +3509,16 @@ class Store:
         packet["required_reads"] = [] if packet["context_complete"] else ["project_instructions", "workspace_context_get"]
         def require_complete_sources() -> None:
             required = packet["required_reads"]
+            originals = {row['id']:row for row in memories_raw}
+            for displayed in packet['relevant_knowledge']:
+                original = originals[displayed['id']]
+                displayed['original_chars'] = len(original['body'])
+                displayed['truncated'] = displayed.get('body') != original['body']
+                displayed['version'] = original['version']
+                if displayed['truncated']:
+                    displayed['read_tool'] = 'memory_get'
+                    if 'memory_get' not in required:
+                        required.append('memory_get')
             if focus:
                 displayed = packet["active_work"]["focus"] or {}
                 if any(displayed.get(key) != focus.get(key) for key in

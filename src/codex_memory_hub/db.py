@@ -10,7 +10,7 @@ from typing import Any, Iterator, Protocol
 
 
 _request_identity: ContextVar[dict[str, str] | None] = ContextVar("continuara_database_identity", default=None)
-SQLITE_SCHEMA_VERSION = 44
+SQLITE_SCHEMA_VERSION = 45
 
 
 SCHEMA = r"""
@@ -1276,6 +1276,9 @@ from .billing import POSTGRES as _BILLING_POSTGRES
 
 POSTGRES_FORWARD_MIGRATIONS += ((44, "yookassa-test-billing", _BILLING_POSTGRES),)
 
+from .memory_maintenance import MIGRATION as _MEMORY_MAINTENANCE
+POSTGRES_FORWARD_MIGRATIONS += ((45, "governed-memory-maintenance", _MEMORY_MAINTENANCE),)
+
 
 def _migration_checksum(name: str, statements: tuple[str, ...]) -> str:
     payload = name + "\n" + "\n-- statement --\n".join(statement.strip() for statement in statements)
@@ -1834,6 +1837,10 @@ class Database:
             for statement in BILLING_TABLES:
                 connection.execute(statement)
             connection.execute("INSERT INTO schema_version(version) VALUES(44)")
+        if not connection.execute("SELECT 1 FROM schema_version WHERE version=45").fetchone():
+            for statement in _MEMORY_MAINTENANCE:
+                connection.execute(statement)
+            connection.execute("INSERT INTO schema_version(version) VALUES(45)")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:

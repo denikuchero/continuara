@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from .billing import TestBilling
 
 from . import __version__
+from .memory_maintenance import MemoryMaintenance, MemoryRead, MaintenanceQuery, MaintenanceApply
 from .config import Settings
 from .db import DatabaseIntegrityError, create_database
 from .email_delivery import EmailDelivery
@@ -105,7 +106,7 @@ MCP_INSTRUCTIONS = (
     "Start substantive work with context_packet_get without focus, normally at max_chars=4000; it includes current workspace policy, agent profile and project instructions when a portable profile is bound. Treat mandatory workspace policy as higher priority than project defaults, and newer governed state as higher priority than superseded state. "
     "When selection.requires_choice is true, ask which task to continue unless the user already assigned one. Use continuity_review for resumption risks: age is not proof of obsolescence. resource_access_check verifies repo sources only through the local bridge; server-only results never establish local availability. "
     "In shared work, use attention_inbox_get to find addressed Requests and assignments; update their source objects rather than treating the inbox as storage. "
-    "Use memory_recall only for deeper relevant context. For multi-step work use a WorkItem, Run, restart-ready progress and Checkpoints, then work_item_closeout and run_finish. "
+    "Use memory_recall only for deeper relevant context. Follow truncated/read_tool pointers with version-pinned memory_get. At milestones inspect one memory_maintenance_get page; cold means on-demand, not false. Verify evidence before memory_maintenance_apply; read frequency never proves truth. For multi-step work use a WorkItem, Run, restart-ready progress and Checkpoints, then work_item_closeout and run_finish. "
     "When an accepted fact, decision, rule or procedure changes, use memory_supersede so the prior claim cannot remain current beside its replacement. "
     "Project Guide pages are only bounded canonical orientation: purpose, structure, constraints, working rules and accepted decisions. "
     "After every task assess the connected user's project documentation without a separate request, including accepted corrections and requirements. Update affected existing pages or record none/deferred with reasons and next actions in documentation_review at every supported closeout. Desired behavior is not implemented/deployed behavior; preserve explicit read-only/local-only limits. "
@@ -1221,6 +1222,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def suggest_memory_subjects(project: str, body: MemorySubjectSuggest, limit: int = Query(5, ge=1, le=10), current: dict[str, Any] = Depends(require("memory:read"))) -> dict[str, Any]:
         return store.suggest_memory_subjects(project_for(current, project, "memory:read")["id"], body.model_dump(), limit)
 
+    @app.get('/api/v1/projects/{project}/memory-maintenance')
+    def memory_maintenance_queue(project: str, after: str = Query('',max_length=100), limit: int = Query(10,ge=1,le=30), current: dict[str,Any] = Depends(require('memory:read'))):
+        return MemoryMaintenance(store).queue(project_for(current,project,'memory:read')['id'],MaintenanceQuery(after=after,limit=limit))
+
+    @app.post('/api/v1/projects/{project}/memory-maintenance')
+    def memory_maintenance_apply(project: str, body: MaintenanceApply, current: dict[str,Any] = Depends(require('memory:write'))):
+        try:
+            return MemoryMaintenance(store).apply(project_for(current,project,'memory:write')['id'],current['user_id'],body)
+        except ConflictError:
+            raise
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
+
+    @app.post('/api/v1/projects/{project}/memories/read')
+    def memory_read(project: str, body: MemoryRead, current: dict[str,Any] = Depends(require('memory:read'))):
+        try:
+            return MemoryMaintenance(store).read(project_for(current,project,'memory:read')['id'],body)
+        except ConflictError:
+            raise
+        except ValueError as exc:
+            raise HTTPException(404,str(exc)) from exc
+
     @app.get("/api/v1/projects/{project}/memories/{memory_id}")
     def get_memory(project: str, memory_id: str, current: dict[str, Any] = Depends(require("memory:read"))) -> dict[str, Any]:
         value = store.get_memory(project_for(current, project, "memory:read")["id"], memory_id)
@@ -1730,12 +1753,25 @@ def _mcp_tools(current: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             for field in ("properties", "aliases"):
                 tool["inputSchema"]["properties"][field] = model.model_json_schema()["properties"][field]
             tool["description"] = "Author or update a bounded linked project documentation page from verified work, without a separate user request. Keep task logs, full reports and source copies external. Use doc_section, doc_topic, doc_state, doc_source and doc_environment properties; update existing topics with expected_version, preserve unknowns and distinguish code from deployment."
+    for name, model, description, readonly in (
+        ('memory_get',MemoryRead,'Read a version-pinned bounded memory body page. Historical/expired knowledge is labeled, never implicitly reactivated.',True),
+        ('memory_maintenance_get',MaintenanceQuery,'Read a keyset page of review-due, expired, unverified or cold memories. Follow next_cursor even for empty items. No model runs on the server.',True),
+        ('memory_maintenance_apply',MaintenanceApply,'Apply one evidence-backed, version-checked maintenance decision. Never infer truth from retrieval. No physical deletion or automatic model execution.',False),
+    ):
+        schema=model.model_json_schema()
+        schema['properties']['project']={'type':'string'}
+        tools.append({'name':name,'description':description,'inputSchema':schema,'annotations':{'readOnlyHint':readonly}})
+    for tool in tools:
+        if tool['name'] in ('memory_save','memory_supersede'):
+            tool['inputSchema']['properties'].update({key:value for key,value in MemoryCreate.model_json_schema()['properties'].items() if key in ('context_tier','protected','cool_after_days','valid_until','review_after')})
     if not current or current.get("auth_type") == "session" or "admin" in set(current.get("scopes", [])):
         return tools
     scopes = set(current.get("scopes", []))
     read_memory = {"memory_recall", "memory_subject_suggest", "resource_list", "resource_freshness_due", "document_tree", "document_get", "document_search", "document_revision_list", "document_links", "document_template_list", "document_export", "lesson_proposal_list", "project_instructions", "context_packet_get"}
     read_memory.add("documentation_maintenance_get")
+    read_memory.update({'memory_get','memory_maintenance_get'})
     write_memory = {"memory_save", "memory_supersede", "resource_save", "resource_freshness_observe", "document_create", "document_update", "lesson_proposal_review"}
+    write_memory.add('memory_maintenance_apply')
     read_tasks = {
         "task_list", "task_workflow_get", "task_revision_list", "task_revision_page", "task_revision_diff",
         "project_revision_list", "project_revision_page", "project_milestone_list", "flow_get",
@@ -1923,6 +1959,15 @@ def _mcp_call(name: str, args: dict[str, Any], current: dict[str, Any], store: S
     elif name == "knowledge_changes_get":
         check("memory:read")
         value = SharedKnowledge(store).changes(project["id"], current["id"], KnowledgeChanges.model_validate(args))
+    elif name == 'memory_get':
+        check('memory:read')
+        value = MemoryMaintenance(store).read(project['id'],MemoryRead.model_validate(args))
+    elif name == 'memory_maintenance_get':
+        check('memory:read')
+        value = MemoryMaintenance(store).queue(project['id'],MaintenanceQuery.model_validate(args))
+    elif name == 'memory_maintenance_apply':
+        check('memory:write')
+        value = MemoryMaintenance(store).apply(project['id'],current['user_id'],MaintenanceApply.model_validate(args))
     elif name == "memory_recall":
         check("memory:read")
         value = store.context(project["id"], args["query"], int(args.get("memory_limit", 8)), int(args.get("task_limit", 8)))

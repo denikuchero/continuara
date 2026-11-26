@@ -201,7 +201,7 @@ def test_health_and_one_time_bootstrap(client: TestClient):
     assert version.status_code == 200
     assert version.headers["cache-control"] == "no-store"
     manifest = version.json()
-    assert manifest["release_version"] == manifest["client_version"] == "2.9.0rc53"
+    assert manifest["release_version"] == manifest["client_version"] == "2.9.0rc54"
     assert manifest["minimum_supported_client_version"] == "2.9.0rc2"
     assert manifest["minimum_supported_launcher_version"] == "2.9.0rc2"
     assert client.get("/static/continuara-mark.svg").status_code == 200

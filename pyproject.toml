@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "continuara"
-version = "2.9.0rc53"
+version = "2.9.0rc54"
 description = "Self-hosted durable project state for AI harnesses"
 readme = "README.md"
 license = "Apache-2.0"

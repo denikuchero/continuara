@@ -292,6 +292,17 @@ class RevisionRestore(BaseModel):
 
 
 class MemoryCreate(BaseModel):
+    context_tier: Literal['auto', 'cold'] = 'auto'
+    protected: bool = False
+    cool_after_days: int = Field(default=90, ge=0, le=3650)
+    valid_until: str | None = None
+    review_after: str | None = None
+
+    @field_validator('valid_until', 'review_after')
+    @classmethod
+    def memory_timestamp(cls, value):
+        return _validate_timestamp(value, 'memory deadline')
+
     kind: MemoryKind = "note"
     title: str = Field(min_length=1, max_length=240)
     body: str = Field(min_length=1, max_length=50_000)
@@ -303,6 +314,9 @@ class MemoryCreate(BaseModel):
 
 
 class MemoryUpdate(BaseModel):
+    context_tier: Literal['auto', 'cold'] | None = None
+    protected: bool | None = None
+    cool_after_days: int | None = Field(default=None, ge=0, le=3650)
     title: str | None = Field(default=None, min_length=1, max_length=240)
     body: str | None = Field(default=None, min_length=1, max_length=50_000)
     status: MemoryStatus | None = None

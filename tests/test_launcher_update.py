@@ -193,7 +193,7 @@ def test_launcher_fails_closed_when_mandatory_update_is_invalid(tmp_path: Path):
     env["CONTINUARA_FAKE_CORRUPT"] = "1"
     result = subprocess.run(["sh", str(launcher), "--update-only"], env=env, text=True, capture_output=True, check=False)
     assert result.returncode == 1
-    assert "launcher 2.9.0rc53 is no longer supported" in result.stderr
+    assert "launcher 2.9.0rc54 is no longer supported" in result.stderr
     assert client.read_text(encoding="utf-8") == "print('old client')\n"
 
 

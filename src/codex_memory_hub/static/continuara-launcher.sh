@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-LAUNCHER_VERSION=2.9.0rc53
+LAUNCHER_VERSION=2.9.0rc54
 service_url=${CMH_URL:-https://continuara.ru}
 data_dir=${XDG_DATA_HOME:-"$HOME/.local/share"}/continuara
 config_dir=${XDG_CONFIG_HOME:-"$HOME/.config"}/continuara
