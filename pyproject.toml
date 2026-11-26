@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "continuara"
+version = "2.9.0rc53"
+description = "Self-hosted durable project state for AI harnesses"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "httpx>=0.27,<1",
+  "mcp>=1.12,<2",
+  "PyJWT[crypto]>=2.10,<3",
+  "pwdlib[argon2]>=0.3,<1",
+  "psycopg[binary]>=3.2,<4",
+  "pydantic>=2.10,<3",
+  "uvicorn>=0.34,<1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[project.scripts]
+continuara = "codex_memory_hub.cli:main"
+continuara-mcp-proxy = "codex_memory_hub.mcp_proxy:main"
+cmh = "codex_memory_hub.cli:main"
+cmh-mcp-proxy = "codex_memory_hub.mcp_proxy:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+codex_memory_hub = ["static/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

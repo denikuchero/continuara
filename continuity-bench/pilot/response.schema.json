@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["action_id", "adopted_fact_ids", "repeated_step_ids", "confidence"],
+  "properties": {
+    "action_id": {"type": "string"},
+    "adopted_fact_ids": {"type": "array", "items": {"type": "string"}},
+    "repeated_step_ids": {"type": "array", "items": {"type": "string"}},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+  }
+}

@@ -1,0 +1,6 @@
+Continuara
+Copyright 2026 Continuara contributors
+
+Original Continuara code: Apache License 2.0. Dependencies retain their licenses.
+This standalone snapshot omits the optional Agentation distribution.
+Its browser entry point is replaced with a no-op for this edition.

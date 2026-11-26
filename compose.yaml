@@ -1,0 +1,75 @@
+name: continuara-local
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: continuara
+      POSTGRES_USER: continuara
+      POSTGRES_PASSWORD: ${CMH_POSTGRES_PASSWORD:?set CMH_POSTGRES_PASSWORD}
+    volumes:
+      - continuara_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U continuara -d continuara"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+
+  migrate:
+    build: .
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CMH_DATABASE_URL: postgresql://continuara:${CMH_POSTGRES_PASSWORD}@postgres:5432/continuara
+      CMH_POSTGRES_PASSWORD: ${CMH_POSTGRES_PASSWORD:?set CMH_POSTGRES_PASSWORD}
+      CMH_POSTGRES_APP_PASSWORD: ${CMH_POSTGRES_APP_PASSWORD:-${CMH_POSTGRES_PASSWORD}}
+    command: ["/bin/sh", "-c", "continuara migrate-schema && continuara configure-postgres-app-role"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  memory-hub:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CMH_DATABASE_URL: postgresql://continuara_app:${CMH_POSTGRES_APP_PASSWORD:-${CMH_POSTGRES_PASSWORD}}@postgres:5432/continuara
+      CMH_AUTO_MIGRATE: "false"
+      CMH_HOST: 0.0.0.0
+      CMH_PORT: 8765
+      PYTHONDONTWRITEBYTECODE: "1"
+      CMH_BACKUP_MAX_AGE_HOURS: ${CMH_BACKUP_MAX_AGE_HOURS:-36}
+    ports:
+      - "127.0.0.1:${CMH_PORT:-8765}:8765"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  continuara_postgres_data:

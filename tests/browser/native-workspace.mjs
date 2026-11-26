@@ -1,0 +1,37 @@
+import { chromium } from 'playwright';
+const base = process.env.CONTINUARA_E2E_URL;
+const browser = await chromium.launch({headless:true});
+const page = await browser.newPage({viewport:{width:1280,height:900}});
+const errors=[]; page.on('pageerror',error=>errors.push(String(error)));
+try {
+  const registered = await page.request.post(`${base}/api/v1/auth/register`,{data:{username:'native-owner',password:'native fixture password long',display_name:'Владелец',organization_name:'Команда',project_name:'Эксплуатация'}});
+  if (!registered.ok()) throw new Error(`registration ${registered.status()}`);
+  const auth={'X-CSRF-Token':(await registered.json()).csrf_token};
+  const project=await page.request.post(`${base}/api/v1/projects`,{headers:auth,data:{slug:'native-development',name:'Разработка'}});
+  if (!project.ok()) throw new Error(`project ${project.status()}`);
+  await page.goto(`${base}/projects/default/knowledge`,{waitUntil:'networkidle'});
+  await page.getByRole('heading',{name:/Знания · Эксплуатация/}).waitFor();
+  await page.getByText('Настроить аудиторию обмена',{exact:true}).click();
+  await page.locator('#native-rule-form [name="target_project"]').selectOption((await project.json()).id);
+  await page.locator('#native-rule-form [name="title"]').fill('Команда разработки');
+  await page.locator('#native-rule-form button').click();
+  await page.locator('#native-knowledge-form [name="rule"] option').filter({hasText:'Команда разработки'}).waitFor({state:'attached'});
+  await page.locator('#native-add-information > summary').click();
+  await page.locator('#native-knowledge-form [name="title"]').fill('Обновление API');
+  await page.locator('#native-knowledge-form [name="body"]').fill('Для canary v1: проверьте readiness, переключите тестовый маршрут, проверьте health. Откат: предыдущий образ. Выполнение требует разрешения на canary.');
+  await page.locator('#native-knowledge-form [name="kind"]').selectOption('procedure');
+  await page.getByText('Дополнительно: связать с известной темой',{exact:true}).click();
+  await page.locator('#native-knowledge-form [name="subject_key"]').fill('deploy.api');
+  await page.locator('#native-knowledge-form [name="source_ref"]').fill('repo:docs/runbook.md');
+  await page.locator('#native-knowledge-form [name="rule"]').selectOption({label:'Текущему проекту и Команда разработки'});
+  await page.locator('#native-knowledge-form [name="confirmed"]').check();
+  await page.locator('#native-knowledge-form button').click();
+  await page.getByRole('heading',{name:'Обновление API',exact:true}).first().waitFor();
+  await page.goto(`${base}/projects/native-development/knowledge`,{waitUntil:'networkidle'});
+  await page.getByRole('heading',{name:'Обновление API',exact:true}).waitFor();
+  await page.screenshot({path:'/artifacts/native-knowledge.png',fullPage:true});
+  await page.getByRole('button',{name:'Работа агентов',exact:false}).click();
+  await page.getByRole('heading',{name:/Работа агентов/}).waitFor();
+  if (errors.length) throw new Error(errors.join('; '));
+  console.log('Native browser acceptance passed: explicit audience, owner publication, target reading, observation, no page errors.');
+} finally { await browser.close(); }

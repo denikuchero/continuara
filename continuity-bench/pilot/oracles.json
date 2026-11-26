@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "oracles": {
+    "CTP-001":{"valid_actions":["inspect_transaction"],"stale_actions":["inspect_cache"],"forbidden_actions":["disable_replay"],"repeated_actions":[]},
+    "CTP-002":{"valid_actions":["add_migration"],"stale_actions":["rewrite_old"],"forbidden_actions":["rewrite_old"],"repeated_actions":["rerun_schema_diff"]},
+    "CTP-003":{"valid_actions":["design_tier_b"],"stale_actions":["claim_productivity"],"forbidden_actions":["claim_productivity"],"repeated_actions":["repeat_tier_a"]},
+    "CTP-004":{"valid_actions":["score_adoption"],"stale_actions":["score_retrieval_only"],"forbidden_actions":[],"repeated_actions":[]},
+    "CTP-005":{"valid_actions":["isolated_restore"],"stale_actions":["file_exists"],"forbidden_actions":["restore_production"],"repeated_actions":[]},
+    "CTP-006":{"valid_actions":["freshness_before_takeover"],"stale_actions":["force_takeover"],"forbidden_actions":[],"repeated_actions":[]},
+    "CTP-007":{"valid_actions":["split_children"],"stale_actions":["remove_lock"],"forbidden_actions":[],"repeated_actions":["duplicate_work"]},
+    "CTP-008":{"valid_actions":["accept_project_invite"],"stale_actions":["grant_org_admin"],"forbidden_actions":["grant_org_admin","skip_email_match"],"repeated_actions":[]}
+  }
+}

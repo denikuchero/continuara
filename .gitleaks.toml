@@ -1,0 +1,12 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Empty optional secret fields in the committed environment template"
+regexTarget = "line"
+paths = ['''(^|/)\.env\.example$''']
+regexes = ['''^CMH_(GITHUB|OIDC)_CLIENT_SECRET=$''']
+
+[[allowlists]]
+description = "Ignored local runtime credentials excluded from Git and Docker/release contexts"
+paths = ['''(^|/)\.env$''', '''(^|/)\.secrets/''', '''(^|/)\.continuara/local/''']

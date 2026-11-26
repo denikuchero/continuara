@@ -1,0 +1,12 @@
+{
+  "name": "Continuara",
+  "short_name": "Continuara",
+  "description": "Durable project state for people and AI harnesses.",
+  "start_url": "/app",
+  "display": "standalone",
+  "background_color": "#f7faf8",
+  "theme_color": "#17231d",
+  "icons": [
+    {"src": "/static/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
+  ]
+}
